@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 
 import {
   STT_ASSET_ORDER,
@@ -12,6 +13,7 @@ import SttLoadingRow from "./SttLoadingRow";
 
 interface Props {
   isDarkMode: boolean;
+  compact: boolean;
   assets: Partial<Record<SttAssetId, SttAssetProgress>>;
   onCancel: () => void;
 }
@@ -41,7 +43,7 @@ const cx = (...classes: (string | false | null | undefined)[]) =>
  * because a stray click landing on the overlay would otherwise abandon a
  * download the doctor is waiting on.
  */
-const SttLoadingModal: React.FC<Props> = ({ isDarkMode, assets, onCancel }) => {
+const SttLoadingModal: React.FC<Props> = ({ isDarkMode, assets, compact, onCancel }) => {
   const [visible, setVisible] = useState(false);
 
   useEffect(() => {
@@ -51,16 +53,17 @@ const SttLoadingModal: React.FC<Props> = ({ isDarkMode, assets, onCancel }) => {
 
   if (!visible) return null;
 
-  return (
+  // Keep the dialog clear of the report’s clipping and stacking contexts.
+  return createPortal(
     <div
       role="dialog"
       aria-modal="true"
       aria-labelledby="stt-loading-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+      className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-900/50 p-3"
     >
       <div
         className={cx(
-          "w-full max-w-md rounded-2xl p-6 shadow-xl",
+          "max-h-full w-full max-w-md overflow-y-auto overscroll-contain rounded-2xl p-4 shadow-xl sm:p-6",
           isDarkMode ? "bg-slate-800" : "bg-white",
         )}
       >
@@ -79,8 +82,9 @@ const SttLoadingModal: React.FC<Props> = ({ isDarkMode, assets, onCancel }) => {
             isDarkMode ? "text-slate-400" : "text-slate-600",
           )}
         >
-          The speech models are downloaded once and then kept in this browser.
-          Later visits start instantly. Nothing you say is uploaded.
+          {compact ? "Loading the compact English model." : "Loading the English speech model."}{" "}
+          Allow microphone access if prompted.
+          Speech is processed in this browser. Nothing you say is uploaded.
         </p>
 
         <ul className="mt-5 space-y-3">
@@ -109,7 +113,8 @@ const SttLoadingModal: React.FC<Props> = ({ isDarkMode, assets, onCancel }) => {
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 };
 

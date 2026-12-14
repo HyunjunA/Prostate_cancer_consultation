@@ -31,6 +31,8 @@ DIST_DIR="${WEBAPP}/node_modules/@huggingface/transformers/dist"
 
 ASR_REPO="onnx-community/moonshine-base-ONNX"
 ASR_REV="b1e9b6aae3c3c7298f10c3798393fdf38e8fbbad"
+TINY_REPO="onnx-community/moonshine-tiny-ONNX"
+TINY_REV="a6da1241cd305dcd64eab1edbd615f2bb9aabb95"
 VAD_REPO="onnx-community/silero-vad"
 VAD_REV="e71cae966052b992a7eca6b17738916ce0eca4ec"
 
@@ -39,10 +41,7 @@ VERIFY_ONLY=0
 
 # repo | relative path | expected bytes
 #
-# Only the files the worker actually requests are listed. Both decoder
-# quantisations are required: the worker picks q4 when a WebGPU adapter is
-# available and the quantized (q8) build otherwise, and with remote loading
-# disabled a missing file is a hard failure rather than a silent fallback.
+# Include the local low-memory fallback and retain older weights for open tabs.
 MANIFEST=(
   "ASR|config.json|922"
   "ASR|generation_config.json|147"
@@ -55,6 +54,14 @@ MANIFEST=(
   "ASR|onnx/decoder_model_merged_quantized.onnx|42498870"
   "VAD|onnx/model.onnx|2243022"
   "VAD|LICENSE|1075"
+  "TINY|config.json|921"
+  "TINY|generation_config.json|147"
+  "TINY|preprocessor_config.json|128"
+  "TINY|special_tokens_map.json|3"
+  "TINY|tokenizer.json|3761754"
+  "TINY|tokenizer_config.json|135735"
+  "TINY|onnx/encoder_model_quantized.onnx|7937661"
+  "TINY|onnx/decoder_model_merged_quantized.onnx|20243286"
 )
 
 WASM_FILES=(
@@ -77,6 +84,8 @@ for entry in "${MANIFEST[@]}"; do
 
   if [[ "${which}" == "ASR" ]]; then
     repo="${ASR_REPO}"; rev="${ASR_REV}"
+  elif [[ "${which}" == "TINY" ]]; then
+    repo="${TINY_REPO}"; rev="${TINY_REV}"
   else
     repo="${VAD_REPO}"; rev="${VAD_REV}"
   fi

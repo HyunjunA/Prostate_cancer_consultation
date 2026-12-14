@@ -57,6 +57,9 @@ export function useSpeechToText({ onText }: Options) {
   const [error, setError] = useState<string | null>(null);
   const [unsupportedReason, setUnsupportedReason] = useState<string | null>(null);
 
+  const preferSmall = useRef(false);
+  const [compact, setCompact] = useState(false);
+  const loadTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const workerRef = useRef<Worker | null>(null);
   // Kept so the listeners added for one dictation can be taken off again. The
   // worker is shared, so leaving them attached would mean a second dictation
@@ -93,6 +96,7 @@ export function useSpeechToText({ onText }: Options) {
    * transcription that has not been delivered yet never will be.
    */
   const releaseWorker = useCallback(() => {
+    clearTimeout(loadTimer.current);
     if (flushTimerRef.current) {
       clearTimeout(flushTimerRef.current);
       flushTimerRef.current = null;
@@ -173,6 +177,7 @@ export function useSpeechToText({ onText }: Options) {
     setAssets({});
     setStatus("loading");
 
+    let isCurrent = () => true;
     try {
       // A flush from the previous dictation may still be outstanding. Drop it:
       // the worker is shared, so attaching a second set of listeners would
@@ -182,52 +187,85 @@ export function useSpeechToText({ onText }: Options) {
       // Shared across dictations, and already holding the models if this is not
       // the first one — in which case "load" is answered with "ready" straight
       // away and the doctor never sees the loading label.
-      const worker = getSttWorker();
-      workerRef.current = worker;
+      let modelReady = false;
+      let micReady = false;
+      const memory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+      let small = preferSmall.current || (memory !== undefined && memory <= 4);
 
-      const onMessage = (event: MessageEvent) => {
-        const message = event.data as SttWorkerMessage;
-        switch (message.type) {
-          case "asset":
-            setAssets((prev) => ({ ...prev, [message.asset.id]: message.asset }));
-            break;
-          case "ready":
-            setStatus("listening");
-            break;
-          case "speech":
-            setSpeaking(message.active);
-            break;
-          case "text":
-            onTextRef.current(message.text);
-            break;
-          case "flushed":
-            // The final sentence has been delivered — `text` for it arrived
-            // just above this, because the worker posts it before `flushed`.
-            stopImmediate();
-            break;
-          case "error":
-            setError(message.message);
-            setStatus("error");
-            break;
-        }
-      };
-      // A worker that throws rather than reporting an error is one that cannot
-      // be reused, so it is thrown away and the next click builds a new one.
-      const onError = (event: ErrorEvent) => {
-        setError(event.message || "Speech recognition failed to start.");
+      const fail = (message: string) => {
+        setError(message);
         setStatus("error");
-        workerRef.current = null;
-        listenersRef.current = null;
+        stopImmediate();
         disposeSttWorker();
       };
-      listenersRef.current = { message: onMessage, error: onError };
-      worker.addEventListener("message", onMessage);
-      worker.addEventListener("error", onError);
-
-      // Start from silence: the worker may still be holding the tail of the
-      // previous dictation.
-      worker.postMessage({ type: "reset" });
-      worker.postMessage({ type: "load" });
+      const watchLoad = () => {
+        clearTimeout(loadTimer.current);
+        loadTimer.current = setTimeout(() => {
+          if (modelReady) fail("Microphone access timed out. Allow microphone access and retry Speak.");
+          else recover("Speech loading stalled. Check your connection and retry Speak.");
+        }, 90_000);
+      };
+      const ready = () => {
+        if (!modelReady || !micReady) return;
+        clearTimeout(loadTimer.current);
+        setStatus("listening");
+      };
+      // A failed WASM heap cannot safely be reused. Keep the same mic stream
+      // and replace only the worker, once, before accepting any speech.
+      function recover(message: string) {
+        if (small || modelReady) return fail(message);
+        releaseWorker();
+        disposeSttWorker();
+        small = true;
+        preferSmall.current = true;
+        try {
+          attach();
+        } catch {
+          fail("Could not start the compact speech worker. Reload the page and retry Speak.");
+        }
+      }
+      function attach() {
+        setCompact(small);
+        setAssets({});
+        const worker = getSttWorker();
+        workerRef.current = worker;
+        const onMessage = (event: MessageEvent) => {
+          if (worker !== workerRef.current) return;
+          const message = event.data as SttWorkerMessage;
+          switch (message.type) {
+            case "asset":
+              watchLoad();
+              setAssets((prev) => ({ ...prev, [message.asset.id]: message.asset }));
+              break;
+            case "ready":
+              modelReady = true;
+              ready();
+              break;
+            case "speech":
+              setSpeaking(message.active);
+              break;
+            case "text":
+              onTextRef.current(message.text);
+              break;
+            case "flushed":
+              stopImmediate();
+              break;
+            case "error":
+              if (message.retrySmall) recover(message.message);
+              else fail(message.message);
+              break;
+          }
+        };
+        const onError = () => recover("Speech recognition failed to start. Reload the page and retry Speak.");
+        listenersRef.current = { message: onMessage, error: onError };
+        isCurrent = () => listenersRef.current?.message === onMessage;
+        worker.addEventListener("message", onMessage);
+        worker.addEventListener("error", onError);
+        watchLoad();
+        worker.postMessage({ type: "reset" });
+        worker.postMessage({ type: "load", small });
+      }
+      attach();
 
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -238,6 +276,10 @@ export function useSpeechToText({ onText }: Options) {
           sampleRate: SAMPLE_RATE,
         },
       });
+      if (!isCurrent()) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       streamRef.current = stream;
 
       // A 16 kHz context is preferred: the browser then resamples the
@@ -257,6 +299,7 @@ export function useSpeechToText({ onText }: Options) {
         source = audioContext.createMediaStreamSource(stream);
       } catch {
         await audioContext.close().catch(() => undefined);
+        if (!isCurrent()) return;
         audioContext = new AudioContext({ latencyHint: "interactive" });
         source = audioContext.createMediaStreamSource(stream);
       }
@@ -264,6 +307,7 @@ export function useSpeechToText({ onText }: Options) {
 
       // Static file, not a bundled module — see public/vad-processor.js.
       await audioContext.audioWorklet.addModule("/vad-processor.js");
+      if (!isCurrent()) return;
       const worklet = new AudioWorkletNode(audioContext, "vad-processor", {
         numberOfInputs: 1,
         numberOfOutputs: 0,
@@ -272,11 +316,14 @@ export function useSpeechToText({ onText }: Options) {
         channelInterpretation: "discrete",
       });
       source.connect(worklet);
+      micReady = true;
+      ready();
 
       worklet.port.onmessage = (event: MessageEvent) => {
-        workerRef.current?.postMessage({ buffer: event.data.buffer });
+        if (modelReady && isCurrent()) workerRef.current?.postMessage({ buffer: event.data.buffer });
       };
     } catch (err) {
+      if (!isCurrent()) return;
       setError(
         err instanceof Error ? err.message : "Could not access the microphone.",
       );
@@ -299,6 +346,7 @@ export function useSpeechToText({ onText }: Options) {
     unsupportedReason,
     status,
     assets,
+    compact,
     speaking,
     error,
     start,

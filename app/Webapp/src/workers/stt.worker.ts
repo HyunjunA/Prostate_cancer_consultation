@@ -27,11 +27,11 @@ import {
   SPEECH_PAD_SAMPLES,
   SPEECH_THRESHOLD,
   STT_MODEL_ID,
+  STT_SMALL_MODEL_ID,
   STT_MODEL_PATH,
   STT_WASM_PATH,
   VAD_MODEL_ID,
   maxNewTokensFor,
-  sttAssetIdFor,
   type SttAssetId,
   type SttWorkerMessage,
 } from "@/lib/sttConstants";
@@ -67,9 +67,86 @@ env.allowRemoteModels = false;
 // a second Response containing an entire model for the Cache Storage API.
 env.useBrowserCache = false;
 
+// Transformers.js calls fetch in this dedicated worker. Verify pinned weights
+// before ONNX sees them, including HTTP cache hits. Retry once on a fresh URL.
+// Update these digests alongside the model manifest in fetch-stt-assets.sh.
+type Weight = { id: SttAssetId; total: number; digest: string };
+const modelIntegrity = new Map<string, Weight>([
+  [`${STT_MODEL_PATH}${STT_SMALL_MODEL_ID}/onnx/encoder_model_quantized.onnx`, { id: "encoder", total: 7937661, digest: "xvxLe8WvdcBZH9FXofOCm1M9GOl2moiP2Vpi5HDdT0o=" }],
+  [`${STT_MODEL_PATH}${STT_SMALL_MODEL_ID}/onnx/decoder_model_merged_quantized.onnx`, { id: "decoder", total: 20243286, digest: "7th4McOmEDU0qufUel1IUCXGWaEyOQFROWHDn+iho2c=" }],
+  ["/stt-models/onnx-community/moonshine-base-ONNX/onnx/decoder_model_merged_q4.onnx", { id: "decoder", total: 72781828, digest: "nybbUMnzsusZYquT6XU/kIxWNngX15EDKvWMv326OAM=" }],
+  ["/stt-models/onnx-community/moonshine-base-ONNX/onnx/decoder_model_merged_quantized.onnx", { id: "decoder", total: 42498870, digest: "zJ881mmKNpxgCLQapgqj+zMi5/A8m98Z2Oa3IAr8pPM=" }],
+  ["/stt-models/onnx-community/moonshine-base-ONNX/onnx/encoder_model.onnx", { id: "encoder", total: 80818781, digest: "FT4Sjnq9ZKdO5H8sP1hcMXHE1Gy7NosDKCeTTE4B53k=" }],
+  ["/stt-models/onnx-community/silero-vad/onnx/model.onnx", { id: "vad", total: 2243022, digest: "pKBozWzx6oNVuEMnWVg4ynSOwpolvJH8gubCmczcWAg=" }],
+]);
+const fetchAsset = self.fetch.bind(self);
+let failedModel: string | undefined;
+
+// Fetch integrity buffers the entire response before exposing the first byte.
+// Count streamed bytes instead, then verify the completed buffer before use.
+async function downloadWeight(url: URL, { id, total, digest }: Weight, cache: RequestCache) {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  let timer = setTimeout(abort, 30_000);
+  let loaded = 0;
+  let lastUpdate = 0;
+  const report = (done: boolean) => post({ type: "asset", asset: { id, loaded, total, done } });
+  report(false);
+  try {
+    const response = await fetchAsset(url, { cache, redirect: "error", signal: controller.signal });
+    if (response.status !== 200 || !response.body) throw new Error("Missing speech model");
+    const reader = response.body.getReader();
+    const bytes = new Uint8Array(total);
+    while (true) {
+      clearTimeout(timer);
+      timer = setTimeout(abort, 30_000);
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes.set(value, loaded);
+      loaded += value.length;
+      if (performance.now() - lastUpdate >= 100) {
+        report(false);
+        lastUpdate = performance.now();
+      }
+    }
+    clearTimeout(timer);
+    if (loaded !== total) throw new Error("Incomplete speech model");
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    if (btoa(String.fromCharCode(...hash)) !== digest) throw new Error("Invalid speech model");
+    report(true);
+    return new Response(new ReadableStream({
+      start(stream) {
+        stream.enqueue(bytes);
+        stream.close();
+      },
+    }), { headers: { "Content-Length": String(total) } });
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
+self.fetch = async (input, init) => {
+  const url = new URL(input instanceof Request ? input.url : input, self.location.href);
+  const weight = modelIntegrity.get(url.pathname);
+  if (!weight || url.origin !== self.location.origin) return fetchAsset(input, init);
+  try {
+    return await downloadWeight(url, weight, "default");
+  } catch {
+    url.searchParams.set("retry", String(Date.now()));
+    try {
+      return await downloadWeight(url, weight, "reload");
+    } catch (error) {
+      failedModel = url.pathname.split("/").pop();
+      throw error;
+    }
+  }
+};
+
 // Guarded the same way the library guards its own default: the wasm backend is
 // absent in environments that never reach it.
 if (env.backends.onnx?.wasm) {
+  env.backends.onnx.wasm.numThreads = 1;
   env.backends.onnx.wasm.wasmPaths = STT_WASM_PATH;
 }
 
@@ -91,54 +168,27 @@ let loading: Promise<void> | null = null;
 // nothing — the page is waiting on that message to enable the button.
 let isLoaded = false;
 
-async function load(): Promise<void> {
+let stage = "voice detector";
+async function load(small: boolean): Promise<void> {
+  failedModel = undefined;
   post({ type: "loading", message: "Loading speech model" });
-
-  // Transformers.js reports per file, and its `done` event carries no byte
-  // counts — so the tally is kept here and every message leaves as a finished
-  // row. The weights land in the browser's Cache API, so all of this is a
-  // first-visit cost only; on later visits the rows complete almost at once.
-  const bytes = new Map<SttAssetId, { loaded: number; total: number }>();
-
-  const progress_callback = (item: {
-    status?: string;
-    name?: string;
-    file?: string;
-    loaded?: number;
-    total?: number;
-  }) => {
-    if (item.status !== "progress" && item.status !== "done") return;
-    const id = sttAssetIdFor(item.name ?? "", item.file ?? "");
-    if (!id) return;
-
-    if (item.status === "progress") {
-      const row = { loaded: item.loaded ?? 0, total: item.total ?? 0 };
-      bytes.set(id, row);
-      post({ type: "asset", asset: { id, ...row, done: false } });
-      return;
-    }
-    // `done` for a file served from cache can be the first event we see, in
-    // which case there is no size to report — the row still has to complete.
-    const total = bytes.get(id)?.total ?? 0;
-    post({ type: "asset", asset: { id, loaded: total, total, done: true } });
-  };
 
   vad = (await AutoModel.from_pretrained(VAD_MODEL_ID, {
     config: { model_type: "custom" } as never,
     device: "wasm",
     session_options: { enableCpuMemArena: false, enableMemPattern: false, graphOptimizationLevel: "basic" },
     dtype: "fp32", // Full precision: the model is 2 MB, quantizing buys nothing.
-    progress_callback,
   })) as unknown as VadModel;
 
-  transcriber = (await pipeline("automatic-speech-recognition", STT_MODEL_ID, {
+  stage = small ? "compact speech model" : "speech model";
+  transcriber = (await pipeline("automatic-speech-recognition", small ? STT_SMALL_MODEL_ID : STT_MODEL_ID, {
     // Some available WebGPU adapters reject the Moonshine MatMulNBits pipeline.
     device: "wasm",
     session_options: { enableCpuMemArena: false, enableMemPattern: false, graphOptimizationLevel: "basic" },
-    dtype: { encoder_model: "fp32", decoder_model_merged: "q8" },
-    progress_callback,
+    dtype: { encoder_model: small ? "q8" : "fp32", decoder_model_merged: "q8" },
   })) as unknown as Transcriber;
 
+  stage = "speech warm-up";
   // Run one silent inference before accepting speech.
   post({ type: "asset", asset: { id: "warmup", loaded: 0, total: 0, done: false } });
   await transcriber(new Float32Array(SAMPLE_RATE), { max_new_tokens: 1 });
@@ -249,7 +299,7 @@ function dispatchSentence(overflow?: Float32Array) {
   padded.set(captured, offset);
   prevBuffers = [];
 
-  pendingTranscription = transcribe(padded);
+  pendingTranscription = transcribe(padded).catch(reportInferenceError);
 
   if (overflow) BUFFER.set(overflow, 0);
   reset(overflow?.length ?? 0);
@@ -282,8 +332,19 @@ async function flush(): Promise<void> {
 
 // ── Message handling ─────────────────────────────────────────────────────────
 
-ctx.onmessage = async (event: MessageEvent) => {
-  const data = event.data as { type?: string; buffer?: Float32Array };
+let inferenceFailed = false;
+function reportInferenceError() {
+  if (inferenceFailed) return;
+  inferenceFailed = true;
+  post({ type: "error", message: "Speech recognition stopped during transcription. Restart Speak and repeat the last sentence." });
+}
+
+ctx.onmessage = (event: MessageEvent) => {
+  void handleMessage(event).catch(reportInferenceError);
+};
+
+async function handleMessage(event: MessageEvent) {
+  const data = event.data as { type?: string; buffer?: Float32Array; small?: boolean };
 
   if (data.type === "load") {
     // Already holding both models from an earlier dictation: answer at once.
@@ -291,11 +352,15 @@ ctx.onmessage = async (event: MessageEvent) => {
       post({ type: "ready" });
       return;
     }
-    loading ??= load().catch((error: unknown) => {
+    const small = data.small === true;
+    loading ??= load(small).catch(() => {
       loading = null;
       post({
         type: "error",
-        message: error instanceof Error ? error.message : String(error),
+        retrySmall: !small && stage !== "voice detector",
+        message: failedModel
+          ? `Could not download and verify ${failedModel}. Check your connection and retry Speak.`
+          : `Could not start the ${stage}. Close other tabs and retry Speak.`,
       });
     });
     return;
@@ -356,4 +421,4 @@ ctx.onmessage = async (event: MessageEvent) => {
   }
 
   dispatchSentence();
-};
+}

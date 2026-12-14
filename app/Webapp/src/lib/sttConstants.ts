@@ -36,6 +36,8 @@ export const VOICE_INPUT_ENABLED = true;
  */
 export const STT_MODEL_ID = "onnx-community/moonshine-base-ONNX";
 
+export const STT_SMALL_MODEL_ID = "onnx-community/moonshine-tiny-ONNX";
+
 /** Voice activity detection model — decides where a spoken sentence ends. */
 export const VAD_MODEL_ID = "onnx-community/silero-vad";
 
@@ -193,7 +195,7 @@ export type SttWorkerMessage =
   // Everything still buffered when the doctor pressed Stop has been transcribed
   // and delivered. Only after this is it safe to detach from the worker.
   | { type: "flushed" }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string; retrySmall?: boolean };
 
 /**
  * Append a transcribed chunk to whatever the doctor has already written, so

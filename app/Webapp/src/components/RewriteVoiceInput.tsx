@@ -50,6 +50,7 @@ const RewriteVoiceInput: React.FC<Props> = ({ isDarkMode, onText }) => {
     unsupportedReason,
     status,
     assets,
+    compact,
     speaking,
     error,
     start,
@@ -87,6 +88,7 @@ const RewriteVoiceInput: React.FC<Props> = ({ isDarkMode, onText }) => {
           <SttLoadingModal
             isDarkMode={isDarkMode}
             assets={assets}
+            compact={compact}
             onCancel={cancel}
           />
         )}

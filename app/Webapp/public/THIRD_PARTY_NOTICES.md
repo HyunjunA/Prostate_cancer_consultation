@@ -6,8 +6,8 @@ distributed. All four components are included under permissive licences that
 permit unrestricted use, including clinical research and commercial deployment.
 
 **Licence compliance note — Moonshine model language.**
-The MIT grant below (§1) applies only to the English Moonshine model currently
-deployed (`moonshine-base-ONNX`). Switching to a non-English legacy Moonshine
+The MIT grant below (§1) applies only to the English Moonshine models currently
+deployed (base and tiny). Switching to a non-English legacy Moonshine
 model would place that model under the Moonshine AI Community Licence instead,
 which is a different, non-commercial licence. Any such change must be reviewed
 before shipping.
@@ -16,9 +16,9 @@ before shipping.
 
 ## 1. Moonshine ASR Model
 
-**Package:** `onnx-community/moonshine-base-ONNX`
-**Original model:** `UsefulSensors/moonshine-base`
-**Version deployed:** base (English)
+**Packages:** `onnx-community/moonshine-base-ONNX`, `onnx-community/moonshine-tiny-ONNX`
+**Original models:** `UsefulSensors/moonshine-base`, `UsefulSensors/moonshine-tiny`
+**Version deployed:** base and tiny (English)
 **Licence:** MIT
 
 ```
