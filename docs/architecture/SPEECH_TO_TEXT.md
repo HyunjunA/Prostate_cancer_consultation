@@ -9,6 +9,35 @@ participates in transcription.
 
 ---
 
+## Current deployment (2026-12-14)
+
+This section supersedes the original model selection and cache descriptions below.
+
+- Speak runs locally in a dedicated worker with one WASM thread. Silero detects speech.
+  Moonshine Base uses the full-precision encoder and an 8-bit decoder by default.
+  Browsers reporting 4 GiB or less through `navigator.deviceMemory` start with
+  Moonshine Tiny (8-bit encoder and decoder). Both models are for English.
+- If Base fails to initialize or warm up, the page releases the worker and retries
+  once with Tiny in a fresh worker. It waits for both the microphone and the model
+  before forwarding audio. An error during transcription does not silently replay
+  or upload a recording. Restart Speak and repeat the last sentence.
+- ASR weights total 123.3 MB for Base and 28.2 MB for Tiny, excluding the shared
+  detector, runtime and tokenizer. The compact model may produce different text.
+  Review the transcript before scoring. Both variants use the HTTP cache. The
+  worker verifies each ONNX file by size and SHA-256 before passing it to ONNX.
+- Run `bash scripts/fetch-stt-assets.sh` from the repository root after installing
+  Webapp dependencies and before packaging the public directory. Run the same
+  command with `--verify` to check file sizes offline. Preserve both Moonshine
+  folders, Silero, `public/stt-wasm` and `public/vad-processor.js` in each release.
+  If restoring an older backup, redeploy this code and these assets together.
+- To check automatic recovery, set `VOICE_TEST_URL` to a test physician dashboard
+  and `VOICE_TEST_AUDIO` to a nonclinical English WAV fixture. From `app/Webapp`,
+  run `npx playwright test --config e2e/playwright.voice.config.ts --project chromium --grep "recovers from"`.
+  This test returns empty Base encoder responses and checks the real rewrite field.
+- A raw numeric exception on an older build does not identify its cause. Browser
+  testing reproduced numeric initialization errors under a constrained WASM heap.
+  The reported value 84048800 was tested by injecting it at pipeline creation.
+
 ## 1. What it does
 
 On the doctor dashboard's topic detail view, the Re-write Practice panel asks *"How would

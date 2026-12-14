@@ -299,6 +299,34 @@ test.describe("Re-write dictation, per browser engine", () => {
     if (relevant.length) console.log(`[${engine}] console errors:`, relevant);
   });
 
+  test("recovers from an unavailable base model and transcribes locally", async ({ page }) => {
+    await page.route("**/api/**", (route) => route.request().method() === "GET"
+      ? route.continue() : route.fulfill({ json: { success: true } }));
+    await installFakeMicAndWorkerTap(page);
+    await page.addInitScript(() => Object.defineProperty(navigator, "deviceMemory", { value: 8 }));
+    let baseAttempts = 0;
+    let compactLoads = 0;
+    await page.route("**/moonshine-base-ONNX/onnx/encoder_model.onnx*", (route) => {
+      baseAttempts++;
+      return route.fulfill({ status: 200, body: "" });
+    });
+    page.on("request", (request) => {
+      if (request.url().includes("moonshine-tiny-ONNX/onnx/encoder_model_quantized.onnx")) compactLoads++;
+    });
+    await page.goto(TARGET!, { waitUntil: "domcontentloaded" });
+    await openRewritePanel(page);
+    const mic = page.locator("[data-tour='rewrite-voice-button'] button").first();
+    const field = page.locator('textarea[placeholder*="Speak"]').first();
+    await field.fill("");
+    await mic.click();
+    await expect(mic).toHaveAttribute("aria-pressed", "true", { timeout: 120_000 });
+    await expect(field).toHaveValue(/.{10}/, { timeout: 60_000 });
+    expect(baseAttempts).toBe(2);
+    expect(compactLoads).toBe(1);
+    await mic.click();
+    await expect(mic).toHaveText("Speak", { timeout: 10_000 });
+  });
+
   test("says why it is unavailable over plain http", async ({ page }) => {
     const insecure = TARGET!.replace(/^https:/, "http:").replace(":3443", ":3001");
     test.skip(insecure === TARGET, "no plain-http equivalent of this URL");
